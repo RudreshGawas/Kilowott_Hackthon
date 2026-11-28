@@ -34,4 +34,4 @@ Webhook requests require `X-WC-Webhook-Signature` and the configured `WOO_WEBHOO
 
 ## MVP boundaries
 
-The MVP is single-store, uses a deterministic communication template as the local fallback, and keeps the admin approval gate. Claude integration can replace the fallback draft implementation once credentials are provided. Multi-store authentication, WhatsApp, and RBAC are deferred.
+The MVP is single-store, uses Google Gemini Free API for AI drafts when `GEMINI_API_KEY` is configured, and falls back to a deterministic communication template. It keeps the admin approval gate. Multi-store authentication, WhatsApp, and RBAC are deferred.

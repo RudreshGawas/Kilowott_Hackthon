@@ -8,8 +8,8 @@ class Settings(BaseSettings):
     woo_consumer_key: str = ""
     woo_consumer_secret: str = ""
     woo_webhook_secret: str = ""
-    anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-20250514"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""

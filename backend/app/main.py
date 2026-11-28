@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, init_db, SessionLocal
+from app.gemini import draft_with_gemini
 from app.models import AgentRun, Communication, Customer, Order, Store, SyncEvent
 from app.schemas import ApprovalIn, CommunicationOut, CustomerOut, OrderOut
 from app.woocommerce import first_tracking, map_woo_status, parse_datetime, verify_webhook
@@ -225,12 +226,23 @@ async def draft_communication(customer_id: int, order_id: int | None = None, db:
 
     first_name = customer.name.split(" ")[0] if customer.name else "there"
     order_ref = f" order #{order.woo_order_id}" if order else ""
-    subject = f"Update on{order_ref}" if order else "A personal update"
-    body = (
-        f"Hi {first_name},\n\n"
-        f"We wanted to share an update on{order_ref}.\n\n"
-        "Thanks,\nDemo Store"
+    generated = await draft_with_gemini(
+        customer_name=customer.name,
+        order_id=order.id if order else None,
+        woo_order_id=order.woo_order_id if order else None,
+        woo_status=order.woo_status if order else None,
+        crm_status=order.crm_status if order else None,
     )
+    if generated:
+        subject = generated.subject
+        body = generated.body
+    else:
+        subject = f"Update on{order_ref}" if order else "A personal update"
+        body = (
+            f"Hi {first_name},\n\n"
+            f"We wanted to share an update on{order_ref}.\n\n"
+            "Thanks,\nDemo Store"
+        )
     import hashlib
     idempotency_key = hashlib.sha256(
         f"demo:{customer_id}:{order_id}:draft".encode()
