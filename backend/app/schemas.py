@@ -1,0 +1,51 @@
+from datetime import datetime
+from decimal import Decimal
+from pydantic import BaseModel, ConfigDict
+
+
+class CustomerOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    woo_customer_id: int
+    email: str | None
+    name: str
+    phone: str | None
+    total_spent: Decimal
+    order_count: int
+    last_order_at: datetime | None
+    segment: str | None
+    churn_risk: str | None
+
+
+class OrderOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    woo_order_id: int
+    customer_id: int | None
+    woo_status: str
+    crm_status: str
+    total: Decimal
+    currency: str
+    tracking_info: str | None
+    woo_modified_at: datetime | None
+    created_at: datetime
+
+
+class CommunicationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    customer_id: int
+    order_id: int | None
+    subject: str
+    body: str
+    status: str
+    created_by: str
+    approved_by: str | None
+    created_at: datetime
+
+
+class ApprovalIn(BaseModel):
+    approved_by: str = "admin"

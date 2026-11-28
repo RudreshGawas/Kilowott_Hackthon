@@ -1,0 +1,23 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    database_url: str = "sqlite+aiosqlite:///./crm.db"
+    redis_url: str = "redis://localhost:6379/0"
+    woo_base_url: str = ""
+    woo_consumer_key: str = ""
+    woo_consumer_secret: str = ""
+    woo_webhook_secret: str = ""
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-sonnet-4-20250514"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    email_from: str = "CRM <crm@example.com>"
+    cors_origins: str = "http://localhost:3000"
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+
+settings = Settings()
