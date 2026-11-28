@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 
 type Customer = {
   id: number;
@@ -25,30 +25,108 @@ type Communication = {
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 export default function Home() {
+  const [token, setToken] = useState<string | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [communications, setCommunications] = useState<Communication[]>([]);
   const [active, setActive] = useState("Customers");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
 
-  async function load() {
+  async function load(accessToken: string) {
+    const headers = { Authorization: `Bearer ${accessToken}` };
     const [customerResponse, communicationResponse] = await Promise.all([
-      fetch(`${API_URL}/api/customers`),
-      fetch(`${API_URL}/api/communications`),
+      fetch(`${API_URL}/api/customers`, { headers }),
+      fetch(`${API_URL}/api/communications`, { headers }),
     ]);
+    if (customerResponse.status === 401 || communicationResponse.status === 401) {
+      setToken(null);
+      throw new Error("Your session expired. Please sign in again.");
+    }
+    if (!customerResponse.ok || !communicationResponse.ok) {
+      throw new Error("Could not load CRM data. Check that the API is available.");
+    }
     setCustomers(await customerResponse.json());
     setCommunications(await communicationResponse.json());
   }
 
   useEffect(() => {
-    load();
-  }, []);
+    if (token) {
+      load(token).catch((loadError: Error) => setError(loadError.message));
+    }
+  }, [token]);
+
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    setLoading(true);
+    try {
+      const response = await fetch(`${API_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      if (!response.ok) {
+        throw new Error(response.status === 503
+          ? "Authentication is not configured on the backend."
+          : "Email or password is incorrect.");
+      }
+      const result: { access_token: string } = await response.json();
+      setToken(result.access_token);
+      setPassword("");
+    } catch (loginError) {
+      setError(loginError instanceof Error ? loginError.message : "Sign-in failed.");
+    } finally {
+      setLoading(false);
+    }
+  }
 
   async function approve(id: number) {
-    await fetch(`${API_URL}/api/communications/${id}/approve`, {
+    if (!token) return;
+    const response = await fetch(`${API_URL}/api/communications/${id}/approve`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved_by: "Admin" }),
+      headers: { Authorization: `Bearer ${token}` },
     });
-    await load();
+    if (!response.ok) {
+      setError("Could not approve this draft.");
+      return;
+    }
+    await load(token);
+  }
+
+  if (!token) {
+    return (
+      <main className="login-page">
+        <form className="login-card" onSubmit={signIn}>
+          <div className="brand login-brand">WC CRM</div>
+          <p className="eyebrow">Admin portal</p>
+          <h1>Sign in</h1>
+          <label htmlFor="email">Email</label>
+          <input
+            id="email"
+            type="email"
+            autoComplete="username"
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            required
+          />
+          <label htmlFor="password">Password</label>
+          <input
+            id="password"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            required
+          />
+          {error && <p className="error">{error}</p>}
+          <button type="submit" disabled={loading}>
+            {loading ? "Signing in..." : "Sign in"}
+          </button>
+        </form>
+      </main>
+    );
   }
 
   return (
@@ -67,8 +145,9 @@ export default function Home() {
             <p className="eyebrow">Demo Store</p>
             <h1>{active}</h1>
           </div>
-          <span className="status">Synced</span>
+          <button className="logout" onClick={() => setToken(null)}>Sign out</button>
         </header>
+        {error && <p className="error">{error}</p>}
 
         {active === "Customers" && (
           <div className="grid">
@@ -99,7 +178,7 @@ export default function Home() {
                   <pre>{message.body}</pre>
                 </div>
                 {message.status === "draft" && (
-                  <button onClick={() => approve(message.id)}>Approve &amp; send</button>
+                  <button onClick={() => approve(message.id)}>Approve draft</button>
                 )}
               </article>
             ))}

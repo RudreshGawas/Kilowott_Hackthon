@@ -2,16 +2,23 @@ import hashlib
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.database import get_db, init_db, SessionLocal
 from app.gemini import draft_with_gemini
-from app.models import AgentRun, Communication, Customer, Order, Store, SyncEvent
-from app.schemas import ApprovalIn, CommunicationOut, CustomerOut, OrderOut
+from app.models import AgentRun, Communication, Customer, Order, Store, SyncEvent, User
+from app.schemas import CommunicationOut, CustomerOut, LoginIn, OrderOut, TokenOut, UserOut
+from app.security import create_access_token, verify_password, JWT_ALGORITHM
 from app.woocommerce import first_tracking, map_woo_status, parse_datetime, verify_webhook
+
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
 
 @asynccontextmanager
@@ -28,7 +35,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="WooCommerce CRM", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[origin.strip() for origin in settings.cors_origins.split(",")],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -46,19 +53,72 @@ async def ready(db: AsyncSession = Depends(get_db)):
     return {"status": "ready", "database": "ok", "queue": "degraded"}
 
 
+async def current_user(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired access token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if not settings.jwt_secret_key:
+        raise HTTPException(503, "JWT_SECRET_KEY is not configured")
+    try:
+        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[JWT_ALGORITHM])
+        user_id = int(payload["sub"])
+    except (JWTError, KeyError, TypeError, ValueError):
+        raise credentials_error
+
+    user = await db.scalar(select(User).where(User.id == user_id))
+    if not user or user.role != "admin":
+        raise credentials_error
+    return user
+
+
+@app.post("/api/auth/login", response_model=TokenOut)
+async def login(credentials: LoginIn, db: AsyncSession = Depends(get_db)):
+    if not settings.jwt_secret_key:
+        raise HTTPException(503, "JWT_SECRET_KEY is not configured")
+    email = credentials.email.strip().lower()
+    user = await db.scalar(select(User).where(User.email == email))
+    if not user or not verify_password(credentials.password, user.password_hash):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return TokenOut(access_token=create_access_token(user.id))
+
+
+@app.get("/api/auth/me", response_model=UserOut)
+async def me(user: User = Depends(current_user)):
+    return user
+
+
 @app.get("/api/customers", response_model=list[CustomerOut])
-async def customers(db: AsyncSession = Depends(get_db)):
+async def customers(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
     result = await db.execute(
-        select(Customer).where(Customer.store_id == 1, Customer.deleted_at.is_(None)).order_by(Customer.id)
+        select(Customer).where(
+            Customer.store_id == user.store_id,
+            Customer.deleted_at.is_(None),
+        ).order_by(Customer.id)
     )
     return list(result.scalars())
 
 
 @app.get("/api/customers/{customer_id}", response_model=CustomerOut)
-async def customer(customer_id: int, db: AsyncSession = Depends(get_db)):
+async def customer(
+    customer_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
     record = await db.scalar(
         select(Customer).where(
-            Customer.store_id == 1,
+            Customer.store_id == user.store_id,
             Customer.id == customer_id,
             Customer.deleted_at.is_(None),
         )
@@ -69,16 +129,28 @@ async def customer(customer_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @app.get("/api/orders", response_model=list[OrderOut])
-async def orders(db: AsyncSession = Depends(get_db)):
+async def orders(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
     result = await db.execute(
-        select(Order).where(Order.store_id == 1, Order.deleted_at.is_(None)).order_by(Order.id.desc())
+        select(Order).where(
+            Order.store_id == user.store_id,
+            Order.deleted_at.is_(None),
+        ).order_by(Order.id.desc())
     )
     return list(result.scalars())
 
 
 @app.get("/api/orders/{order_id}", response_model=OrderOut)
-async def order(order_id: int, db: AsyncSession = Depends(get_db)):
-    record = await db.scalar(select(Order).where(Order.store_id == 1, Order.id == order_id))
+async def order(
+    order_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    record = await db.scalar(
+        select(Order).where(Order.store_id == user.store_id, Order.id == order_id)
+    )
     if not record:
         raise HTTPException(404, "Order not found")
     return record
@@ -185,18 +257,27 @@ async def upsert_order(db: AsyncSession, payload: dict) -> Order:
 
 
 @app.get("/api/communications", response_model=list[CommunicationOut])
-async def communications(db: AsyncSession = Depends(get_db)):
+async def communications(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
     result = await db.execute(
-        select(Communication).where(Communication.store_id == 1).order_by(Communication.created_at.desc())
+        select(Communication).where(
+            Communication.store_id == user.store_id
+        ).order_by(Communication.created_at.desc())
     )
     return list(result.scalars())
 
 
 @app.post("/api/communications/{communication_id}/approve", response_model=CommunicationOut)
-async def approve(communication_id: int, approval: ApprovalIn, db: AsyncSession = Depends(get_db)):
+async def approve(
+    communication_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
     record = await db.scalar(
         select(Communication).where(
-            Communication.store_id == 1,
+            Communication.store_id == user.store_id,
             Communication.id == communication_id,
         )
     )
@@ -205,7 +286,7 @@ async def approve(communication_id: int, approval: ApprovalIn, db: AsyncSession 
     if record.status not in {"draft", "failed"}:
         raise HTTPException(409, f"Cannot approve message in {record.status} state")
     record.status = "approved"
-    record.approved_by = approval.approved_by
+    record.approved_by = user.email
     record.approved_content_hash = hashlib.sha256((record.subject + "\n" + record.body).encode()).hexdigest()
     await db.commit()
     await db.refresh(record)
@@ -213,16 +294,29 @@ async def approve(communication_id: int, approval: ApprovalIn, db: AsyncSession 
 
 
 @app.post("/api/communications/draft", response_model=CommunicationOut)
-async def draft_communication(customer_id: int, order_id: int | None = None, db: AsyncSession = Depends(get_db)):
+async def draft_communication(
+    customer_id: int,
+    order_id: int | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
     customer = await db.scalar(
-        select(Customer).where(Customer.store_id == 1, Customer.id == customer_id)
+        select(Customer).where(
+            Customer.store_id == user.store_id,
+            Customer.id == customer_id,
+        )
     )
     if not customer:
         raise HTTPException(404, "Customer not found")
 
     order = None
     if order_id:
-        order = await db.scalar(select(Order).where(Order.store_id == 1, Order.id == order_id))
+        order = await db.scalar(
+            select(Order).where(
+                Order.store_id == user.store_id,
+                Order.id == order_id,
+            )
+        )
 
     first_name = customer.name.split(" ")[0] if customer.name else "there"
     order_ref = f" order #{order.woo_order_id}" if order else ""
@@ -249,7 +343,7 @@ async def draft_communication(customer_id: int, order_id: int | None = None, db:
     ).hexdigest()
     existing = await db.scalar(
         select(Communication).where(
-            Communication.store_id == 1,
+            Communication.store_id == user.store_id,
             Communication.idempotency_key == idempotency_key,
         )
     )
@@ -257,7 +351,7 @@ async def draft_communication(customer_id: int, order_id: int | None = None, db:
         return existing
 
     record = Communication(
-        store_id=1,
+        store_id=user.store_id,
         customer_id=customer.id,
         order_id=order.id if order else None,
         subject=subject,
@@ -268,7 +362,7 @@ async def draft_communication(customer_id: int, order_id: int | None = None, db:
     )
     db.add(record)
     db.add(AgentRun(
-        store_id=1,
+        store_id=user.store_id,
         agent_name="communication",
         model="deterministic-template",
         input=f'{{"customer_id":{customer_id},"order_id":{order_id}}}',

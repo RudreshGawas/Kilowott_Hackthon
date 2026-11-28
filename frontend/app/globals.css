@@ -31,4 +31,14 @@ h1 { margin: 0; }
 .badge { border-radius: 999px; padding: 5px 8px; font-size: 12px; background: #fff4d6; color: #8a6412; }
 .badge.approved { background: #daf5e5; color: #14734b; }
 .empty { background: white; border: 1px solid #e5e9f2; border-radius: 12px; padding: 30px; }
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 20px; background: #f3f6fb; }
+.login-card { width: min(100%, 400px); background: white; border: 1px solid #e5e9f2; border-radius: 14px; padding: 30px; box-shadow: 0 8px 32px rgba(23,32,51,.08); }
+.login-brand { color: #172033; padding: 0 0 28px; }
+.login-card h1 { margin: 0 0 22px; }
+.login-card label { display: block; margin: 14px 0 6px; font-size: 13px; font-weight: 600; }
+.login-card input { width: 100%; padding: 11px 12px; border: 1px solid #d5dce8; border-radius: 8px; font: inherit; }
+.login-card button { width: 100%; margin-top: 20px; border: 0; border-radius: 8px; padding: 12px; background: #2b62d1; color: white; font: inherit; font-weight: 600; cursor: pointer; }
+.login-card button:disabled { opacity: .65; cursor: wait; }
+.error { color: #b42318; background: #fff0ef; border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+.logout { border: 1px solid #d5dce8; border-radius: 8px; background: white; color: #526078; padding: 8px 12px; cursor: pointer; }
 @media (max-width: 700px) { main { grid-template-columns: 1fr; } aside { display: flex; gap: 4px; align-items: center; overflow-x: auto; } .brand { padding: 8px; } .nav { width: auto; } .content { padding: 24px 16px; } }

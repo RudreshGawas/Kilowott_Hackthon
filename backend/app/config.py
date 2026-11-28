@@ -8,6 +8,8 @@ class Settings(BaseSettings):
     woo_consumer_key: str = ""
     woo_consumer_secret: str = ""
     woo_webhook_secret: str = ""
+    jwt_secret_key: str = ""
+    access_token_minutes: int = 60
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     smtp_host: str = ""

@@ -47,5 +47,20 @@ class CommunicationOut(BaseModel):
     created_at: datetime
 
 
-class ApprovalIn(BaseModel):
-    approved_by: str = "admin"
+class LoginIn(BaseModel):
+    email: str
+    password: str
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    role: str
+    store_id: int
