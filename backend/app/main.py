@@ -1,35 +1,59 @@
 import hashlib
+import json
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
+from redis.exceptions import RedisError
 from jose import JWTError, jwt
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db, init_db, SessionLocal
+from app.email_provider import EmailProviderError, send_with_resend
 from app.gemini import draft_with_gemini
 from app.models import AgentRun, Communication, Customer, Order, Store, SyncEvent, User
-from app.schemas import CommunicationOut, CustomerOut, LoginIn, OrderOut, TokenOut, UserOut
+from app.schemas import (
+    CommunicationOut,
+    CommunicationSendOut,
+    CustomerOut,
+    LoginIn,
+    OrderOut,
+    TokenOut,
+    UserOut,
+)
 from app.security import create_access_token, verify_password, JWT_ALGORITHM
-from app.woocommerce import first_tracking, map_woo_status, parse_datetime, verify_webhook
+from app.woocommerce import (
+    WooCommerceConnectionError,
+    check_woocommerce_connection,
+    first_tracking,
+    map_woo_status,
+    money,
+    parse_datetime,
+    verify_webhook,
+)
+from app.webhook_queue import create_redis_client, enqueue_webhook_event
 
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    await init_db()
-    async with SessionLocal() as db:
-        store = await db.scalar(select(Store).where(Store.id == 1))
-        if not store:
-            db.add(Store(id=1, name="Demo Store", base_url=""))
-            await db.commit()
-    yield
+async def lifespan(application: FastAPI):
+    application.state.redis = create_redis_client()
+    try:
+        await init_db()
+        async with SessionLocal() as db:
+            store = await db.scalar(select(Store).where(Store.id == 1))
+            if not store:
+                db.add(Store(id=1, name="Demo Store", base_url=""))
+                await db.commit()
+        yield
+    finally:
+        await application.state.redis.aclose()
 
 
 app = FastAPI(title="WooCommerce CRM", lifespan=lifespan)
@@ -48,9 +72,13 @@ async def health():
 
 
 @app.get("/ready")
-async def ready(db: AsyncSession = Depends(get_db)):
+async def ready(request: Request, db: AsyncSession = Depends(get_db)):
     await db.execute(select(Store.id).limit(1))
-    return {"status": "ready", "database": "ok", "queue": "degraded"}
+    try:
+        await request.app.state.redis.ping()
+    except RedisError as error:
+        raise HTTPException(503, "Redis webhook queue is unavailable") from error
+    return {"status": "ready", "database": "ok", "queue": "ok"}
 
 
 async def current_user(
@@ -94,6 +122,30 @@ async def login(credentials: LoginIn, db: AsyncSession = Depends(get_db)):
 @app.get("/api/auth/me", response_model=UserOut)
 async def me(user: User = Depends(current_user)):
     return user
+
+
+@app.post("/api/woocommerce/test-connection")
+async def test_woocommerce_connection(user: User = Depends(current_user)):
+    if not all(
+        (
+            settings.woo_base_url,
+            settings.woo_consumer_key,
+            settings.woo_consumer_secret,
+        )
+    ):
+        raise HTTPException(
+            503,
+            "WooCommerce is not configured. Set WOO_BASE_URL and API credentials.",
+        )
+    try:
+        await check_woocommerce_connection(
+            settings.woo_base_url,
+            settings.woo_consumer_key,
+            settings.woo_consumer_secret,
+        )
+    except WooCommerceConnectionError as error:
+        raise HTTPException(502, str(error)) from error
+    return {"connected": True}
 
 
 @app.get("/api/customers", response_model=list[CustomerOut])
@@ -159,9 +211,9 @@ async def order(
 @app.post("/api/webhooks/woocommerce", status_code=200)
 async def woo_webhook(
     request: Request,
-    x_wc_webhook_id: str | None = Header(default=None),
     x_wc_webhook_resource: str | None = Header(default=None),
     x_wc_webhook_event: str | None = Header(default=None),
+    x_wc_webhook_delivery_id: str | None = Header(default=None),
     x_wc_webhook_signature: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
@@ -169,23 +221,72 @@ async def woo_webhook(
     if not verify_webhook(raw, x_wc_webhook_signature):
         raise HTTPException(401, "Invalid webhook signature")
 
-    payload = await request.json()
-    delivery_id = x_wc_webhook_id or payload.get("id") and str(payload["id"]) or "unknown"
-    event_type = f"{x_wc_webhook_resource}.{x_wc_webhook_event}"
-    payload_hash = hashlib.sha256(raw).hexdigest()
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(400, "Webhook body must be valid JSON")
 
+    resource = (x_wc_webhook_resource or "").lower()
+    event = (x_wc_webhook_event or "").lower()
+    if resource not in {"order", "customer"} or event not in {
+        "created",
+        "updated",
+        "deleted",
+    }:
+        raise HTTPException(400, "Unsupported WooCommerce webhook resource or event")
+    if not isinstance(payload, dict) or not payload.get("id"):
+        raise HTTPException(400, "Webhook payload must contain an entity id")
+    try:
+        entity_id = int(payload["id"])
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Webhook entity id must be an integer")
+    if entity_id <= 0:
+        raise HTTPException(400, "Webhook entity id must be positive")
+
+    payload_hash = hashlib.sha256(raw).hexdigest()
+    delivery_id = x_wc_webhook_delivery_id or payload_hash
+    if len(delivery_id) > 200:
+        raise HTTPException(400, "Webhook delivery ID is too long")
+    event_type = f"{resource}.{event}"
+
+    try:
+        queue_id = await enqueue_webhook_event(
+            request.app.state.redis,
+            store_id=1,
+            delivery_id=delivery_id,
+            event_type=event_type,
+            payload_hash=payload_hash,
+            payload=payload,
+        )
+    except RedisError as error:
+        raise HTTPException(
+            503,
+            "Webhook queue is unavailable; WooCommerce should retry delivery.",
+        ) from error
+    return {"status": "queued", "queue_id": queue_id}
+
+
+async def process_webhook_event(
+    db: AsyncSession,
+    *,
+    store_id: int,
+    delivery_id: str,
+    event_type: str,
+    payload_hash: str,
+    payload: dict,
+) -> str:
     existing = await db.scalar(
         select(SyncEvent).where(
-            SyncEvent.store_id == 1,
+            SyncEvent.store_id == store_id,
             SyncEvent.delivery_id == delivery_id,
             SyncEvent.payload_hash == payload_hash,
         )
     )
     if existing:
-        return {"status": "duplicate"}
+        return "duplicate"
 
     sync_event = SyncEvent(
-        store_id=1,
+        store_id=store_id,
         delivery_id=delivery_id,
         event_type=event_type,
         payload_hash=payload_hash,
@@ -195,64 +296,289 @@ async def woo_webhook(
     db.add(sync_event)
     await db.flush()
 
-    try:
-        if x_wc_webhook_resource == "order" or "order" in event_type:
-            await upsert_order(db, payload)
-        elif x_wc_webhook_resource == "customer" or "customer" in event_type:
-            await upsert_customer(db, payload)
-        sync_event.status = "processed"
-        sync_event.processed_at = datetime.utcnow()
-    except Exception as exc:
-        sync_event.status = "failed"
-        sync_event.error = str(exc)
+    resource, event = event_type.split(".", 1)
+    stale = False
+    if event == "deleted":
+        if resource == "order":
+            stale = await soft_delete_order(db, store_id, payload)
+        else:
+            stale = await soft_delete_customer(db, store_id, payload)
+    elif resource == "order":
+        order, customer, status_changed, stale = await upsert_order(
+            db, store_id, payload
+        )
+        if not stale and status_changed and customer and customer.email:
+            await create_order_status_draft(
+                db,
+                store_id=store_id,
+                order=order,
+                customer=customer,
+                payload_hash=payload_hash,
+            )
+    else:
+        _, stale = await upsert_customer(db, store_id, payload)
+
+    sync_event.status = "stale" if stale else "processed"
+    sync_event.processed_at = datetime.now(timezone.utc)
     await db.commit()
-    return {"status": sync_event.status}
+    return sync_event.status
 
 
-async def upsert_customer(db: AsyncSession, payload: dict) -> Customer:
+async def upsert_customer(
+    db: AsyncSession,
+    store_id: int,
+    payload: dict,
+) -> tuple[Customer, bool]:
     woo_id = int(payload["id"])
-    modified = parse_datetime(payload.get("date_modified"))
-    record = await db.scalar(
-        select(Customer).where(Customer.store_id == 1, Customer.woo_customer_id == woo_id)
+    modified = parse_datetime(
+        payload.get("date_modified_gmt") or payload.get("date_modified")
     )
-    if record and record.woo_modified_at and modified and modified < record.woo_modified_at:
-        return record
+    record = await db.scalar(
+        select(Customer).where(
+            Customer.store_id == store_id,
+            Customer.woo_customer_id == woo_id,
+        )
+    )
+    if record and is_stale_update(modified, record.woo_modified_at):
+        return record, True
     billing = payload.get("billing") or {}
     if not record:
-        record = Customer(store_id=1, woo_customer_id=woo_id)
+        record = Customer(store_id=store_id, woo_customer_id=woo_id)
         db.add(record)
     record.email = payload.get("email") or billing.get("email")
     record.name = f"{payload.get('first_name') or billing.get('first_name', '')} {payload.get('last_name') or billing.get('last_name', '')}".strip()
     record.phone = billing.get("phone")
-    record.woo_modified_at = modified
+    record.woo_modified_at = modified or record.woo_modified_at
     record.deleted_at = None
-    return record
+    return record, False
 
 
-async def upsert_order(db: AsyncSession, payload: dict) -> Order:
+async def upsert_order(
+    db: AsyncSession,
+    store_id: int,
+    payload: dict,
+) -> tuple[Order, Customer | None, bool, bool]:
     woo_id = int(payload["id"])
-    modified = parse_datetime(payload.get("date_modified"))
-    record = await db.scalar(select(Order).where(Order.store_id == 1, Order.woo_order_id == woo_id))
-    if record and record.woo_modified_at and modified and modified < record.woo_modified_at:
-        return record
+    modified = parse_datetime(
+        payload.get("date_modified_gmt") or payload.get("date_modified")
+    )
+    record = await db.scalar(
+        select(Order).where(
+            Order.store_id == store_id,
+            Order.woo_order_id == woo_id,
+        )
+    )
+    if record and is_stale_update(modified, record.woo_modified_at):
+        return record, None, False, True
+
+    is_new_order = record is None
+    previous_status = record.woo_status if record else None
     woo_status = payload.get("status", "")
     customer_payload_id = int(payload.get("customer_id") or 0)
     customer = None
     if customer_payload_id:
         customer = await db.scalar(
-            select(Customer).where(Customer.store_id == 1, Customer.woo_customer_id == customer_payload_id)
+            select(Customer).where(
+                Customer.store_id == store_id,
+                Customer.woo_customer_id == customer_payload_id,
+            )
         )
+        if not customer:
+            billing = payload.get("billing") or {}
+            customer_name = (
+                f"{billing.get('first_name', '')} {billing.get('last_name', '')}"
+            ).strip()
+            customer = Customer(
+                store_id=store_id,
+                woo_customer_id=customer_payload_id,
+                email=billing.get("email"),
+                name=customer_name,
+                phone=billing.get("phone"),
+                woo_modified_at=modified,
+            )
+            db.add(customer)
+            await db.flush()
+    elif record and record.customer_id:
+        customer = await db.scalar(
+            select(Customer).where(
+                Customer.store_id == store_id,
+                Customer.id == record.customer_id,
+            )
+        )
+
     if not record:
-        record = Order(store_id=1, woo_order_id=woo_id)
+        record = Order(store_id=store_id, woo_order_id=woo_id)
         db.add(record)
     record.customer_id = customer.id if customer else None
     record.woo_status = woo_status
     record.crm_status = map_woo_status(woo_status)
-    record.total = __import__("app.woocommerce", fromlist=["money"]).money(payload.get("total"))
+    record.total = money(payload.get("total"))
     record.currency = payload.get("currency", "USD")
     record.tracking_info = first_tracking(payload)
-    record.woo_modified_at = modified
+    record.woo_modified_at = modified or record.woo_modified_at
     record.deleted_at = None
+    record.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    return record, customer, is_new_order or previous_status != woo_status, False
+
+
+def is_stale_update(
+    incoming: datetime | None,
+    current: datetime | None,
+) -> bool:
+    if incoming is None or current is None:
+        return False
+    if incoming.tzinfo is None:
+        incoming = incoming.replace(tzinfo=timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return incoming < current
+
+
+async def soft_delete_order(
+    db: AsyncSession,
+    store_id: int,
+    payload: dict,
+) -> bool:
+    woo_id = int(payload["id"])
+    record = await db.scalar(
+        select(Order).where(
+            Order.store_id == store_id,
+            Order.woo_order_id == woo_id,
+        )
+    )
+    if not record:
+        return False
+    modified = parse_datetime(
+        payload.get("date_modified_gmt") or payload.get("date_modified")
+    )
+    if is_stale_update(modified, record.woo_modified_at):
+        return True
+    record.deleted_at = datetime.now(timezone.utc)
+    record.woo_modified_at = modified or record.woo_modified_at
+    return False
+
+
+async def soft_delete_customer(
+    db: AsyncSession,
+    store_id: int,
+    payload: dict,
+) -> bool:
+    woo_id = int(payload["id"])
+    record = await db.scalar(
+        select(Customer).where(
+            Customer.store_id == store_id,
+            Customer.woo_customer_id == woo_id,
+        )
+    )
+    if not record:
+        return False
+    modified = parse_datetime(
+        payload.get("date_modified_gmt") or payload.get("date_modified")
+    )
+    if is_stale_update(modified, record.woo_modified_at):
+        return True
+    record.deleted_at = datetime.now(timezone.utc)
+    record.woo_modified_at = modified or record.woo_modified_at
+    return False
+
+
+ORDER_DRAFT_COPY = {
+    "processing": (
+        "Order #{order_id} confirmed",
+        "Your order is currently being processed.",
+    ),
+    "on-hold": (
+        "Update on order #{order_id}",
+        "Your order is currently on hold. We will share an update when more information is available.",
+    ),
+    "completed": (
+        "Order #{order_id} completed",
+        "WooCommerce marks your order as completed. Please contact us if you need help.",
+    ),
+    "failed": (
+        "Payment update for order #{order_id}",
+        "The payment for your order is marked as failed. Please check the payment status or contact us for help.",
+    ),
+}
+
+
+async def create_order_status_draft(
+    db: AsyncSession,
+    *,
+    store_id: int,
+    order: Order,
+    customer: Customer,
+    payload_hash: str,
+) -> Communication | None:
+    copy = ORDER_DRAFT_COPY.get(order.woo_status)
+    if not copy or not customer.email:
+        return None
+
+    idempotency_key = hashlib.sha256(
+        f"{store_id}:order-status:{order.woo_order_id}:{payload_hash}".encode()
+    ).hexdigest()
+    existing = await db.scalar(
+        select(Communication).where(
+            Communication.store_id == store_id,
+            Communication.idempotency_key == idempotency_key,
+        )
+    )
+    if existing:
+        return existing
+
+    first_name = customer.name.split(" ")[0] if customer.name else "there"
+    generated = await draft_with_gemini(
+        customer_name=first_name,
+        order_id=order.id,
+        woo_order_id=order.woo_order_id,
+        woo_status=order.woo_status,
+        crm_status=order.crm_status,
+    )
+    if generated:
+        subject, body = generated.subject, generated.body
+        model = settings.gemini_model
+    else:
+        subject_template, body_template = copy
+        subject = subject_template.format(order_id=order.woo_order_id)
+        body = (
+            f"Hi {first_name},\n\n"
+            f"{body_template.format(order_id=order.woo_order_id)}\n\n"
+            "Thanks,\nDemo Store"
+        )
+        model = "deterministic-template"
+
+    record = Communication(
+        store_id=store_id,
+        customer_id=customer.id,
+        order_id=order.id,
+        channel="email",
+        subject=subject,
+        body=body,
+        status="draft",
+        created_by="agent",
+        idempotency_key=idempotency_key,
+    )
+    db.add(record)
+    db.add(
+        AgentRun(
+            store_id=store_id,
+            agent_name="communication",
+            prompt_version="order-status-v1",
+            model=model,
+            input=json.dumps(
+                {
+                    "customer_first_name": first_name,
+                    "woo_order_id": order.woo_order_id,
+                    "woo_status": order.woo_status,
+                    "crm_status": order.crm_status,
+                }
+            ),
+            tool_calls="[]",
+            output=json.dumps({"subject": subject, "body": body}),
+            status="completed",
+        )
+    )
     return record
 
 
@@ -287,10 +613,143 @@ async def approve(
         raise HTTPException(409, f"Cannot approve message in {record.status} state")
     record.status = "approved"
     record.approved_by = user.email
-    record.approved_content_hash = hashlib.sha256((record.subject + "\n" + record.body).encode()).hexdigest()
+    record.approved_content_hash = communication_content_hash(record)
     await db.commit()
     await db.refresh(record)
     return record
+
+
+def communication_content_hash(record: Communication) -> str:
+    return hashlib.sha256(
+        (record.subject + "\n" + record.body).encode()
+    ).hexdigest()
+
+
+@app.post(
+    "/api/communications/{communication_id}/send",
+    response_model=CommunicationSendOut,
+)
+async def send_approved_communication(
+    communication_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    if not settings.resend_api_key or not settings.email_from:
+        raise HTTPException(
+            503,
+            "Email delivery is not configured. Set RESEND_API_KEY and EMAIL_FROM.",
+        )
+
+    record = await db.scalar(
+        select(Communication).where(
+            Communication.store_id == user.store_id,
+            Communication.id == communication_id,
+        )
+    )
+    if not record:
+        raise HTTPException(404, "Communication not found")
+    if record.status != "approved" or not record.approved_content_hash:
+        raise HTTPException(409, "Only approved communications can be sent")
+    if record.channel != "email":
+        raise HTTPException(409, "Only email communications can be sent")
+    content_hash = communication_content_hash(record)
+    if record.approved_content_hash != content_hash:
+        record.status = "draft"
+        record.approved_by = None
+        record.approved_content_hash = None
+        await db.commit()
+        raise HTTPException(
+            409,
+            "Message content changed after approval. Review and approve it again.",
+        )
+
+    customer = await db.scalar(
+        select(Customer).where(
+            Customer.store_id == user.store_id,
+            Customer.id == record.customer_id,
+            Customer.deleted_at.is_(None),
+        )
+    )
+    if not customer or not customer.email:
+        raise HTTPException(422, "Customer does not have an email address")
+    if settings.resend_test_mode and not settings.resend_test_recipient.strip():
+        raise HTTPException(
+            503,
+            "Set RESEND_TEST_RECIPIENT to the email address on your Resend account.",
+        )
+    recipient = (
+        settings.resend_test_recipient.strip()
+        if settings.resend_test_mode
+        else customer.email
+    )
+
+    claim = await db.execute(
+        update(Communication)
+        .where(
+            Communication.store_id == user.store_id,
+            Communication.id == communication_id,
+            Communication.status == "approved",
+            Communication.approved_content_hash == content_hash,
+            Communication.subject == record.subject,
+            Communication.body == record.body,
+        )
+        .values(status="sending")
+    )
+    if claim.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(409, "Communication is already being sent or is no longer approved")
+    await db.commit()
+
+    idempotency_key = (
+        f"crm-{user.store_id}-{communication_id}-{content_hash}"
+    )
+    try:
+        provider_message_id = await send_with_resend(
+            api_key=settings.resend_api_key,
+            from_email=settings.email_from,
+            to_email=recipient,
+            subject=record.subject,
+            body=record.body,
+            idempotency_key=idempotency_key,
+        )
+    except EmailProviderError as error:
+        record.status = "failed"
+        db.add(
+            AgentRun(
+                store_id=user.store_id,
+                agent_name="communication_delivery",
+                prompt_version="resend-v1",
+                model="resend",
+                input=json.dumps({"communication_id": record.id}),
+                tool_calls="[]",
+                output=json.dumps({"error": str(error)}),
+                status="failed",
+            )
+        )
+        await db.commit()
+        raise HTTPException(502, str(error)) from error
+
+    record.status = "sent"
+    record.sent_at = datetime.now(timezone.utc)
+    db.add(
+        AgentRun(
+            store_id=user.store_id,
+            agent_name="communication_delivery",
+            prompt_version="resend-v1",
+            model="resend",
+            input=json.dumps({"communication_id": record.id}),
+            tool_calls="[]",
+            output=json.dumps({"provider_message_id": provider_message_id}),
+            status="completed",
+        )
+    )
+    await db.commit()
+    await db.refresh(record)
+    return CommunicationSendOut(
+        **CommunicationOut.model_validate(record).model_dump(),
+        delivered_to=recipient,
+        test_mode=settings.resend_test_mode,
+    )
 
 
 @app.post("/api/communications/draft", response_model=CommunicationOut)

@@ -8,15 +8,19 @@ class Settings(BaseSettings):
     woo_consumer_key: str = ""
     woo_consumer_secret: str = ""
     woo_webhook_secret: str = ""
+    woo_allow_insecure_http: bool = False
     jwt_secret_key: str = ""
     access_token_minutes: int = 60
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    resend_api_key: str = ""
+    resend_test_mode: bool = True
+    resend_test_recipient: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
     smtp_password: str = ""
-    email_from: str = "CRM <crm@example.com>"
+    email_from: str = "onboarding@resend.dev"
     cors_origins: str = "http://localhost:3000"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

@@ -45,6 +45,12 @@ class CommunicationOut(BaseModel):
     created_by: str
     approved_by: str | None
     created_at: datetime
+    sent_at: datetime | None
+
+
+class CommunicationSendOut(CommunicationOut):
+    delivered_to: str
+    test_mode: bool
 
 
 class LoginIn(BaseModel):

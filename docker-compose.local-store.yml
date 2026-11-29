@@ -1,0 +1,64 @@
+services:
+  wordpress-db:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: local-only-wordpress-password
+      MARIADB_ROOT_PASSWORD: local-only-root-password
+    volumes:
+      - wordpress_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  wordpress:
+    image: wordpress:php8.2-apache
+    depends_on:
+      wordpress-db:
+        condition: service_healthy
+    environment:
+      WORDPRESS_DB_HOST: wordpress-db:3306
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: local-only-wordpress-password
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_CONFIG_EXTRA: "define('WP_HOME', 'http://localhost:8080'); define('WP_SITEURL', 'http://localhost:8080');"
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - wordpress_data:/var/www/html
+      - ./wordpress-apache-rewrites.conf:/etc/apache2/conf-enabled/wordpress-apache-rewrites.conf:ro
+    restart: unless-stopped
+
+  wordpress-cli:
+    image: wordpress:cli-php8.2
+    profiles: ["tools"]
+    user: "33:33"
+    depends_on:
+      wordpress-db:
+        condition: service_healthy
+      wordpress:
+        condition: service_started
+    environment:
+      WORDPRESS_DB_HOST: wordpress-db:3306
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: local-only-wordpress-password
+      WORDPRESS_DB_NAME: wordpress
+    volumes:
+      - wordpress_data:/var/www/html
+
+  backend:
+    environment:
+      WOO_BASE_URL: http://host.docker.internal:8080
+      WOO_ALLOW_INSECURE_HTTP: "true"
+
+  worker:
+    environment:
+      WOO_BASE_URL: http://host.docker.internal:8080
+      WOO_ALLOW_INSECURE_HTTP: "true"
+
+volumes:
+  wordpress_db_data:
+  wordpress_data:

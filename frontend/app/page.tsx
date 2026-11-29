@@ -20,6 +20,18 @@ type Communication = {
   body: string;
   status: string;
   customer_id: number;
+  sent_at: string | null;
+};
+
+type Order = {
+  id: number;
+  woo_order_id: number;
+  customer_id: number | null;
+  woo_status: string;
+  crm_status: string;
+  total: string;
+  currency: string;
+  tracking_info: string | null;
 };
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -27,28 +39,43 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 export default function Home() {
   const [token, setToken] = useState<string | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
   const [communications, setCommunications] = useState<Communication[]>([]);
   const [active, setActive] = useState("Customers");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
+  const [sendingId, setSendingId] = useState<number | null>(null);
+  const [testingWooConnection, setTestingWooConnection] = useState(false);
 
   async function load(accessToken: string) {
     const headers = { Authorization: `Bearer ${accessToken}` };
-    const [customerResponse, communicationResponse] = await Promise.all([
+    const [customerResponse, orderResponse, communicationResponse] = await Promise.all([
       fetch(`${API_URL}/api/customers`, { headers }),
+      fetch(`${API_URL}/api/orders`, { headers }),
       fetch(`${API_URL}/api/communications`, { headers }),
     ]);
-    if (customerResponse.status === 401 || communicationResponse.status === 401) {
+    if (
+      customerResponse.status === 401
+      || orderResponse.status === 401
+      || communicationResponse.status === 401
+    ) {
       setToken(null);
       throw new Error("Your session expired. Please sign in again.");
     }
-    if (!customerResponse.ok || !communicationResponse.ok) {
+    if (!customerResponse.ok || !orderResponse.ok || !communicationResponse.ok) {
       throw new Error("Could not load CRM data. Check that the API is available.");
     }
-    setCustomers(await customerResponse.json());
-    setCommunications(await communicationResponse.json());
+    const [customerData, orderData, communicationData] = await Promise.all([
+      customerResponse.json(),
+      orderResponse.json(),
+      communicationResponse.json(),
+    ]);
+    setCustomers(customerData);
+    setOrders(orderData);
+    setCommunications(communicationData);
   }
 
   useEffect(() => {
@@ -93,6 +120,65 @@ export default function Home() {
       return;
     }
     await load(token);
+  }
+
+  async function send(id: number) {
+    if (
+      !token
+      || !window.confirm(
+        "Send this approved email via Resend? In test mode, it goes only to your configured test recipient.",
+      )
+    ) return;
+    setError("");
+    setNotice("");
+    setSendingId(id);
+    try {
+      const response = await fetch(`${API_URL}/api/communications/${id}/send`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => null);
+        throw new Error(result?.detail || "Email could not be sent.");
+      }
+      const result = await response.json();
+      await load(token);
+      setNotice(
+        result.test_mode
+          ? `Test email sent to ${result.delivered_to}.`
+          : `Email sent to ${result.delivered_to}.`,
+      );
+    } catch (sendError) {
+      setError(sendError instanceof Error ? sendError.message : "Email could not be sent.");
+    } finally {
+      setSendingId(null);
+    }
+  }
+
+  async function testWooConnection() {
+    if (!token) return;
+    setError("");
+    setNotice("");
+    setTestingWooConnection(true);
+    try {
+      const response = await fetch(`${API_URL}/api/woocommerce/test-connection`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.detail || "WooCommerce connection check failed.");
+      }
+      setNotice("WooCommerce API connection succeeded.");
+    } catch (connectionError) {
+      setError(
+        connectionError instanceof Error
+          ? connectionError.message
+          : "WooCommerce connection check failed.",
+      );
+    } finally {
+      setTestingWooConnection(false);
+    }
   }
 
   if (!token) {
@@ -148,6 +234,7 @@ export default function Home() {
           <button className="logout" onClick={() => setToken(null)}>Sign out</button>
         </header>
         {error && <p className="error">{error}</p>}
+        {notice && <p className="notice">{notice}</p>}
 
         {active === "Customers" && (
           <div className="grid">
@@ -168,27 +255,87 @@ export default function Home() {
           </div>
         )}
 
-        {active === "Approvals" && (
-          <div className="messages">
-            {communications.map((message) => (
-              <article className="message" key={message.id}>
-                <div>
-                  <span className={`badge ${message.status}`}>{message.status}</span>
-                  <h2>{message.subject}</h2>
-                  <pre>{message.body}</pre>
-                </div>
-                {message.status === "draft" && (
-                  <button onClick={() => approve(message.id)}>Approve draft</button>
-                )}
-              </article>
-            ))}
+        {active === "Orders" && (
+          <div className="order-list">
+            {orders.length === 0 && <div className="empty">No orders have synced yet.</div>}
+            {orders.map((order) => {
+              const customer = customers.find((item) => item.id === order.customer_id);
+              return (
+                <article className="order-card" key={order.id}>
+                  <div className="order-heading">
+                    <div>
+                      <p className="eyebrow">WooCommerce order</p>
+                      <h2>#{order.woo_order_id}</h2>
+                    </div>
+                    <span className="badge">{order.crm_status.replaceAll("_", " ")}</span>
+                  </div>
+                  <div className="order-details">
+                    <span>Customer: <strong>{customer?.name || "Guest / unmatched"}</strong></span>
+                    <span>Total: <strong>{order.total} {order.currency}</strong></span>
+                    <span>Woo status: <strong>{order.woo_status}</strong></span>
+                    {order.tracking_info && <span>Tracking: <strong>{order.tracking_info}</strong></span>}
+                  </div>
+                </article>
+              );
+            })}
           </div>
         )}
 
-        {active !== "Customers" && active !== "Approvals" && (
+        {active === "Approvals" && (
+          <div className="messages">
+            {communications.map((message) => {
+              const recipient = customers.find(
+                (customer) => customer.id === message.customer_id,
+              )?.email;
+              return (
+                <article className="message" key={message.id}>
+                  <div>
+                    <span className={`badge ${message.status}`}>{message.status}</span>
+                    <h2>{message.subject}</h2>
+                    <p className="recipient">To: {recipient || "No email address"}</p>
+                    <pre>{message.body}</pre>
+                    {message.sent_at && (
+                      <p className="sent-at">
+                        Sent {new Date(message.sent_at).toLocaleString()}
+                      </p>
+                    )}
+                  </div>
+                  <div className="message-actions">
+                    {(message.status === "draft" || message.status === "failed") && (
+                      <button onClick={() => approve(message.id)}>
+                        {message.status === "failed" ? "Review & re-approve" : "Approve draft"}
+                      </button>
+                    )}
+                    {message.status === "approved" && (
+                      <button
+                        onClick={() => void send(message.id)}
+                        disabled={sendingId !== null || !recipient}
+                        title={!recipient ? "A customer email address is required" : undefined}
+                      >
+                        {sendingId === message.id ? "Sending..." : "Send email"}
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {active === "Sync" && (
           <div className="empty">
-            <h2>{active}</h2>
-            <p>This vertical slice is ready to connect to the next workflow.</p>
+            <h2>WooCommerce connection</h2>
+            <p>
+              Verify the API credentials configured on the backend. Credentials are never
+              sent to the browser or returned by this check.
+            </p>
+            <button
+              className="primary-action"
+              onClick={testWooConnection}
+              disabled={testingWooConnection}
+            >
+              {testingWooConnection ? "Checking..." : "Test WooCommerce connection"}
+            </button>
           </div>
         )}
       </section>
