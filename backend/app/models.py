@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -31,18 +31,20 @@ class Customer(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
     woo_customer_id: Mapped[int] = mapped_column(Integer, index=True)
-    email: Mapped[str | None] = mapped_column(String(320), index=True)
+    email: Mapped[str] = mapped_column(String(320), index=True, nullable=True)
     name: Mapped[str] = mapped_column(String(300), default="")
-    phone: Mapped[str | None] = mapped_column(String(50))
+    phone: Mapped[str] = mapped_column(String(50), nullable=True)
     total_spent: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0"))
     order_count: Mapped[int] = mapped_column(Integer, default=0)
-    last_order_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    segment: Mapped[str | None] = mapped_column(String(100))
-    churn_risk: Mapped[str | None] = mapped_column(String(20))
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    woo_modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_order_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    segment: Mapped[str] = mapped_column(String(100), nullable=True)
+    churn_risk: Mapped[str] = mapped_column(String(20), nullable=True)
+    tags: Mapped[str] = mapped_column(Text, nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    woo_modified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
     orders: Mapped[list["Order"]] = relationship(back_populates="customer")
+    emails: Mapped[list["CustomerEmail"]] = relationship(back_populates="customer")
 
 
 class Order(Base):
@@ -52,18 +54,37 @@ class Order(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
     woo_order_id: Mapped[int] = mapped_column(Integer, index=True)
-    customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"))
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), nullable=True)
     woo_status: Mapped[str] = mapped_column(String(50))
     crm_status: Mapped[str] = mapped_column(String(50))
     total: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0"))
     currency: Mapped[str] = mapped_column(String(10), default="USD")
-    tracking_info: Mapped[str | None] = mapped_column(Text)
-    woo_modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    tracking_info: Mapped[str] = mapped_column(Text, nullable=True)
+    woo_modified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
-    customer: Mapped[Customer | None] = relationship(back_populates="orders")
+    customer: Mapped["Customer"] = relationship(back_populates="orders")
+    items: Mapped[list["OrderItem"]] = relationship(back_populates="order")
+
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    __table_args__ = (
+        UniqueConstraint("store_id", "woo_order_item_id", name="uq_store_woo_order_item"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    woo_order_item_id: Mapped[int] = mapped_column(Integer)
+    product_name: Mapped[str] = mapped_column(String(300))
+    sku: Mapped[str] = mapped_column(String(100), nullable=True)
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    price: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0"))
+
+    order: Mapped["Order"] = relationship(back_populates="items")
 
 
 class Communication(Base):
@@ -73,17 +94,17 @@ class Communication(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
     customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"))
-    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"))
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), nullable=True)
     channel: Mapped[str] = mapped_column(String(30), default="email")
     subject: Mapped[str] = mapped_column(String(300))
     body: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(20), default="draft")
     created_by: Mapped[str] = mapped_column(String(20), default="agent")
-    approved_by: Mapped[str | None] = mapped_column(String(200))
-    approved_content_hash: Mapped[str | None] = mapped_column(String(64))
+    approved_by: Mapped[str] = mapped_column(String(200), nullable=True)
+    approved_content_hash: Mapped[str] = mapped_column(String(64), nullable=True)
     idempotency_key: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
-    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SyncEvent(Base):
@@ -99,9 +120,9 @@ class SyncEvent(Base):
     payload_hash: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(30), default="queued")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
-    error: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
-    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class AgentRun(Base):
@@ -111,9 +132,59 @@ class AgentRun(Base):
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
     agent_name: Mapped[str] = mapped_column(String(100))
     prompt_version: Mapped[str] = mapped_column(String(50), default="v1")
-    model: Mapped[str | None] = mapped_column(String(100))
+    model: Mapped[str] = mapped_column(String(100), nullable=True)
     input: Mapped[str] = mapped_column(Text)
     tool_calls: Mapped[str] = mapped_column(Text, default="[]")
     output: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class Segment(Base):
+    __tablename__ = "segments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(Text, nullable=True)
+    rule: Mapped[str] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class CustomerEmail(Base):
+    __tablename__ = "customer_emails"
+    __table_args__ = (
+        UniqueConstraint("customer_id", "email", name="uq_customer_email"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    email: Mapped[str] = mapped_column(String(320))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+    customer: Mapped["Customer"] = relationship(back_populates="emails")
+
+
+class SyncState(Base):
+    __tablename__ = "sync_state"
+    __table_args__ = (
+        UniqueConstraint("store_id", "resource", name="uq_store_resource"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    resource: Mapped[str] = mapped_column(String(50))
+    last_modified_cursor: Mapped[str] = mapped_column(String(100), nullable=True)
+    last_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class DeadLetter(Base):
+    __tablename__ = "dead_letters"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    event_id: Mapped[str] = mapped_column(String(200))
+    error: Mapped[str] = mapped_column(Text)
+    payload: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)

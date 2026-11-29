@@ -30,6 +30,7 @@ services:
     volumes:
       - wordpress_data:/var/www/html
       - ./wordpress-apache-rewrites.conf:/etc/apache2/conf-enabled/wordpress-apache-rewrites.conf:ro
+    command: ["bash", "-c", "a2enmod rewrite && apache2-foreground"]
     restart: unless-stopped
 
   wordpress-cli:
@@ -53,11 +54,17 @@ services:
     environment:
       WOO_BASE_URL: http://host.docker.internal:8080
       WOO_ALLOW_INSECURE_HTTP: "true"
+      WOO_CONSUMER_KEY: baf13e08a9bc228c6c83a687c293b6bc6c6b772c26ecbaf78fb6b5773ebd4102
+      WOO_CONSUMER_SECRET: cs_b283e396aa29b6d66ffbd7d50123a25e4224448f
+      WOO_WEBHOOK_SECRET: replace-with-wc-webhook-secret
 
   worker:
     environment:
       WOO_BASE_URL: http://host.docker.internal:8080
       WOO_ALLOW_INSECURE_HTTP: "true"
+      WOO_CONSUMER_KEY: baf13e08a9bc228c6c83a687c293b6bc6c6b772c26ecbaf78fb6b5773ebd4102
+      WOO_CONSUMER_SECRET: cs_b283e396aa29b6d66ffbd7d50123a25e4224448f
+      WOO_WEBHOOK_SECRET: replace-with-wc-webhook-secret
 
 volumes:
   wordpress_db_data:

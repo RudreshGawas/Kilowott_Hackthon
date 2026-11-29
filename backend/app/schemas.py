@@ -70,3 +70,19 @@ class UserOut(BaseModel):
     email: str
     role: str
     store_id: int
+
+
+class DraftIn(BaseModel):
+    customer_id: int
+    order_id: int | None = None
+
+
+class OrderSupportIn(BaseModel):
+    query: str
+    customer_id: int | None = None
+    order_id: int | None = None
+
+
+class NlQueryIn(BaseModel):
+    query: str
+
