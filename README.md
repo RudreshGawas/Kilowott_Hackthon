@@ -1,7 +1,7 @@
 # WooCommerce CRM
 
-Demo Video : https://youtu.be/y2kGi6P0brY
-Youtube video containing full project walkthrough
+Demo Video : https://drive.google.com/file/d/1wT9clmKWtq9280sUSYrYjd-qWQAVWgZh/view?usp=drive_link
+video Link containing full project walkthrough
 
 AI-assisted CRM for WooCommerce, implementing the vertical slice:
 WooCommerce webhook -> CRM customer/order update -> AI draft -> human approval -> outbound-ready message.
